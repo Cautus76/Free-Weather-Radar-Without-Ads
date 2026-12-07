@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: tomatplay-meteo
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: NODE_ENV=production node server.ts
+    healthCheckPath: /api/forecast
+    envVars:
+      - key: NODE_ENV
+        value: production

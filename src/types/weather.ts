@@ -298,6 +298,23 @@ export function saveLocation(loc: SavedLocation): void {
 }
 
 export function getApiBase(): string {
+  const envBase =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_API_BASE === 'string'
+      ? import.meta.env.VITE_API_BASE.trim().replace(/\/+$/, '')
+      : '';
+  if (envBase) return envBase;
+
+  if (typeof document !== 'undefined') {
+    const metaContent = document
+      .querySelector('meta[name="meteo-api-base"]')
+      ?.getAttribute('content')
+      ?.trim()
+      .replace(/\/+$/, '');
+    if (metaContent) return metaContent;
+  }
+
   if (typeof window !== 'undefined' && window.location.pathname.startsWith('/meteo')) {
     return '/meteo/api';
   }

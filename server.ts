@@ -1685,6 +1685,19 @@ const VALID_RADAR_FILENAME =
 function buildApiRouter(): express.Router {
   const router = express.Router();
 
+  // Allow cross-origin requests from static frontend deployments
+  router.use((req: Request, res: Response, next: express.NextFunction) => {
+    const allowedOrigin = process.env.CORS_ORIGIN || '*';
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   router.get('/radar/frames', async (req: Request, res: Response) => {
     try {
       const productParam = req.query.product === 'maxz' ? 'maxz' : 'cappi';
@@ -1969,6 +1982,16 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    // Ensure /meteo redirects to /meteo/ (preserving query params) so ./assets/* resolves under /meteo/
+    app.use((req: Request, res: Response, next: express.NextFunction) => {
+      if (req.method === 'GET' && req.originalUrl.split('?')[0] === '/meteo') {
+        const qsIndex = req.originalUrl.indexOf('?');
+        const qs = qsIndex >= 0 ? req.originalUrl.slice(qsIndex) : '';
+        res.redirect(302, `/meteo/${qs}`);
+        return;
+      }
+      next();
+    });
     app.use('/', express.static(distDir, { index: false }));
     app.use('/meteo', express.static(distDir, { index: false }));
 
