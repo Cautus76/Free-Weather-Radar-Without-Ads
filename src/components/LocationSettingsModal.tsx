@@ -1,17 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  History,
   Loader2,
   LocateFixed,
   MapPin,
-  RotateCcw,
   Search,
   X,
 } from 'lucide-react';
 import type { LanguagePack } from '../i18n/translations';
 import { LANGUAGE_PACKS } from '../i18n/translations';
 import type { LocationSearchResult, SavedLocation } from '../types/weather';
-import { DEFAULT_LOCATION, getApiBase } from '../types/weather';
+import {
+  getApiBase,
+  loadLocationHistory,
+  removeLocationFromHistory,
+} from '../types/weather';
 
 interface LocationSettingsModalProps {
   isOpen: boolean;
@@ -58,6 +62,7 @@ export const LocationSettingsModal: React.FC<LocationSettingsModalProps> = ({
 
   const [locating, setLocating] = useState<boolean>(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [history, setHistory] = useState<SavedLocation[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -74,6 +79,7 @@ export const LocationSettingsModal: React.FC<LocationSettingsModalProps> = ({
     setLatInput(String(currentLocation.lat));
     setLonInput(String(currentLocation.lon));
     setDraftLangPref(languagePreference);
+    setHistory(loadLocationHistory());
     setQuery('');
     setResults([]);
     setSearchError(null);
@@ -229,18 +235,23 @@ export const LocationSettingsModal: React.FC<LocationSettingsModalProps> = ({
     );
   };
 
-  const handleResetDefault = () => {
+  const handleSelectHistory = (item: SavedLocation) => {
     setSelectedResultId(null);
-    setName(DEFAULT_LOCATION.name);
-    setRegion(DEFAULT_LOCATION.region);
-    setCountry(DEFAULT_LOCATION.country);
-    setCountryCode(DEFAULT_LOCATION.countryCode || 'CZ');
-    setOsmKey(DEFAULT_LOCATION.osmKey || '');
-    setNameLocale(DEFAULT_LOCATION.nameLocale || 'cs-CZ');
-    setIsCustomName(false);
-    setLatInput(String(DEFAULT_LOCATION.lat));
-    setLonInput(String(DEFAULT_LOCATION.lon));
+    setName(item.name);
+    setRegion(item.region);
+    setCountry(item.country);
+    setCountryCode(item.countryCode || '');
+    setOsmKey(item.osmKey || '');
+    setNameLocale(item.nameLocale || '');
+    setIsCustomName(Boolean(item.isCustomName));
+    setLatInput(String(item.lat));
+    setLonInput(String(item.lon));
     setFormError(null);
+  };
+
+  const handleRemoveHistory = (e: React.MouseEvent, item: SavedLocation) => {
+    e.stopPropagation();
+    setHistory(removeLocationFromHistory(item.lat, item.lon));
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -371,17 +382,57 @@ export const LocationSettingsModal: React.FC<LocationSettingsModalProps> = ({
                 )}
                 <span>{ui.myLocation}</span>
               </button>
-
-              <button
-                type="button"
-                onClick={handleResetDefault}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium rounded-md border border-slate-800 bg-slate-900/70 hover:bg-slate-800 text-slate-300 transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>{ui.defaultLocation}</span>
-              </button>
             </div>
           </div>
+
+          {/* Recent Location History */}
+          {history.length > 0 && (
+            <div>
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400 mb-1.5">
+                <History className="w-3 h-3 text-slate-500" />
+                <span>{ui.recentLocations}</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {history.map((item) => {
+                  const isActive =
+                    Math.abs(Number(latInput) - item.lat) < 0.005 &&
+                    Math.abs(Number(lonInput) - item.lon) < 0.005 &&
+                    name === item.name;
+                  return (
+                    <div
+                      key={`${item.lat},${item.lon}`}
+                      className={`inline-flex items-center rounded-md border text-[11px] transition-colors ${
+                        isActive
+                          ? 'border-sky-500/60 bg-sky-500/15 text-white'
+                          : 'border-slate-800 bg-slate-900/70 hover:bg-slate-800 text-slate-200'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSelectHistory(item)}
+                        className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 font-medium cursor-pointer"
+                      >
+                        <span>{item.name}</span>
+                        {item.countryCode && (
+                          <span className="text-[9px] font-mono text-slate-400">
+                            {item.countryCode}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => handleRemoveHistory(e, item)}
+                        aria-label={`${item.name} — ×`}
+                        className="pr-1.5 pl-0.5 py-1 text-slate-500 hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Search Results */}
           {(searching || searchError || hasSearched) && (

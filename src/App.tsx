@@ -14,12 +14,15 @@ import type {
   SavedLocation,
 } from './types/weather';
 import {
+  addLocationToHistory,
   formatLongDateInZone,
   formatTimeInZone,
   getApiBase,
+  loadLocationHistory,
   loadSavedLocation,
   saveLocation,
   syncLocationToUrl,
+  updateLocationInHistory,
 } from './types/weather';
 
 const AUTO_REFRESH_SECONDS = 5 * 60; // 5 minutes
@@ -112,6 +115,7 @@ export default function App() {
             if (prev.timeZone === nextTz && prev.countryCode === nextCc) return prev;
             const updated = { ...prev, timeZone: nextTz, countryCode: nextCc };
             saveLocation(updated);
+            updateLocationInHistory(updated);
             return updated;
           });
         }
@@ -224,6 +228,7 @@ export default function App() {
                 nameLocale: locale,
               };
           saveLocation(updated);
+          updateLocationInHistory(updated);
           return updated;
         });
       } catch {
@@ -263,11 +268,20 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [refreshAll]);
 
+  // Seed history with initial active location if history is still empty
+  useEffect(() => {
+    if (loadLocationHistory().length === 0) {
+      addLocationToHistory(location);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSaveLocation = (
     nextLocation: SavedLocation,
     nextLangPreference: string,
   ) => {
     saveLocation(nextLocation);
+    addLocationToHistory(nextLocation);
     saveLanguagePreference(nextLangPreference);
     setLocation(nextLocation);
     setLanguagePreference(nextLangPreference);

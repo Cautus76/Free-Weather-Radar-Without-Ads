@@ -254,18 +254,22 @@ export const RadarMapPanel: React.FC<RadarMapPanelProps> = ({
 
     for (const frame of radarData.frames) {
       if (radarData.mode === 'rainviewer' && frame.xyzTemplate) {
-        const tileLayer = L.tileLayer(`${apiBase}/${frame.xyzTemplate}`, {
-          opacity: 0,
-          maxNativeZoom: 7,
-          maxZoom: 14,
-          zIndex: 250,
-          crossOrigin: 'anonymous',
-        });
+        const sep = frame.xyzTemplate.includes('?') ? '&' : '?';
+        const tileLayer = L.tileLayer(
+          `${apiBase}/${frame.xyzTemplate}${sep}phase=${precipPhase}&v=6`,
+          {
+            opacity: 0,
+            maxNativeZoom: 7,
+            maxZoom: 14,
+            zIndex: 250,
+            crossOrigin: 'anonymous',
+          },
+        );
         tileLayer.addTo(radarGroup);
         overlaysRef.current.set(frame.id, tileLayer);
       } else {
         const sep = frame.tilePath.includes('?') ? '&' : '?';
-        const url = `${apiBase}/${frame.tilePath}${sep}phase=${precipPhase}`;
+        const url = `${apiBase}/${frame.tilePath}${sep}phase=${precipPhase}&v=5`;
         const preImg = new Image();
         preImg.src = url;
 
@@ -293,7 +297,7 @@ export const RadarMapPanel: React.FC<RadarMapPanelProps> = ({
     const currentFrame = frames[activeIndex];
     const currentId = currentFrame?.id;
     const currentCloudPath = currentFrame?.cloudTilePath ?? null;
-    const activeRadarOpacity = radarData?.mode === 'rainviewer' ? 0.85 : LAYER_OPACITY;
+    const activeRadarOpacity = LAYER_OPACITY;
 
     for (const [cloudPath, overlay] of cloudOverlaysRef.current.entries()) {
       overlay.setOpacity(cloudPath === currentCloudPath ? LAYER_OPACITY : 0);
@@ -392,8 +396,8 @@ export const RadarMapPanel: React.FC<RadarMapPanelProps> = ({
                 <svg viewBox="0 0 24 14" className="w-6 h-3.5 text-white" fill="none">
                   <path
                     d="M6.5 11.5L9.5 2.5M11 11.5L14 2.5M15.5 11.5L18.5 2.5"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
+                    stroke="#FFFFFF"
+                    strokeWidth="2.2"
                     strokeLinecap="round"
                   />
                 </svg>
@@ -408,20 +412,20 @@ export const RadarMapPanel: React.FC<RadarMapPanelProps> = ({
                 <svg viewBox="0 0 28 14" className="w-7 h-3.5 text-white" fill="none">
                   <path
                     d="M5 3.5V10.5M2 5.2L8 8.8M8 5.2L2 8.8"
-                    stroke="currentColor"
-                    strokeWidth="1.3"
+                    stroke="#FFFFFF"
+                    strokeWidth="1.65"
                     strokeLinecap="round"
                   />
                   <path
                     d="M14 3.5V10.5M11 5.2L17 8.8M17 5.2L11 8.8"
-                    stroke="currentColor"
-                    strokeWidth="1.3"
+                    stroke="#FFFFFF"
+                    strokeWidth="1.65"
                     strokeLinecap="round"
                   />
                   <path
                     d="M23 3.5V10.5M20 5.2L26 8.8M26 5.2L20 8.8"
-                    stroke="currentColor"
-                    strokeWidth="1.3"
+                    stroke="#FFFFFF"
+                    strokeWidth="1.65"
                     strokeLinecap="round"
                   />
                 </svg>
@@ -499,23 +503,31 @@ export const RadarMapPanel: React.FC<RadarMapPanelProps> = ({
               type="button"
               onClick={handleTogglePlay}
               disabled={frames.length === 0}
-              className={`h-10 px-3.5 flex items-center gap-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+              className={`h-10 px-3.5 flex items-center justify-center gap-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
                 isPlaying
                   ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
                   : 'bg-sky-500 text-slate-950 hover:bg-sky-400'
               }`}
             >
               {isPlaying ? (
-                <>
-                  <Pause className="w-3.5 h-3.5 fill-current" />
-                  <span>{ui.pause}</span>
-                </>
+                <Pause className="w-3.5 h-3.5 fill-current shrink-0" />
               ) : (
-                <>
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>{ui.play}</span>
-                </>
+                <Play className="w-3.5 h-3.5 fill-current shrink-0" />
               )}
+              <span className="inline-grid items-center">
+                <span
+                  className={`col-start-1 row-start-1 text-center ${isPlaying ? 'visible' : 'invisible'}`}
+                  aria-hidden={!isPlaying}
+                >
+                  {ui.pause}
+                </span>
+                <span
+                  className={`col-start-1 row-start-1 text-center ${!isPlaying ? 'visible' : 'invisible'}`}
+                  aria-hidden={isPlaying}
+                >
+                  {ui.play}
+                </span>
+              </span>
             </button>
 
             <button

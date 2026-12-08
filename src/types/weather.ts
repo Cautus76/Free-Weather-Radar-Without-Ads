@@ -297,6 +297,74 @@ export function saveLocation(loc: SavedLocation): void {
   }
 }
 
+const LOCATION_HISTORY_STORAGE_KEY = 'tomatplay_meteo_history_v1';
+const MAX_LOCATION_HISTORY = 8;
+
+function isSameCoords(aLat: number, aLon: number, bLat: number, bLon: number): boolean {
+  return Math.abs(aLat - bLat) < 0.005 && Math.abs(aLon - bLon) < 0.005;
+}
+
+export function loadLocationHistory(): SavedLocation[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LOCATION_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const list: SavedLocation[] = [];
+    for (const item of parsed) {
+      const sanitized = sanitizeSavedLocation(item as Partial<SavedLocation>);
+      if (sanitized && !list.some((x) => isSameCoords(x.lat, x.lon, sanitized.lat, sanitized.lon))) {
+        list.push(sanitized);
+      }
+      if (list.length >= MAX_LOCATION_HISTORY) break;
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+function saveLocationHistory(list: SavedLocation[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      LOCATION_HISTORY_STORAGE_KEY,
+      JSON.stringify(list.slice(0, MAX_LOCATION_HISTORY)),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function addLocationToHistory(loc: SavedLocation): SavedLocation[] {
+  const sanitized = sanitizeSavedLocation(loc);
+  if (!sanitized) return loadLocationHistory();
+  const prev = loadLocationHistory();
+  const filtered = prev.filter((item) => !isSameCoords(item.lat, item.lon, sanitized.lat, sanitized.lon));
+  const next = [sanitized, ...filtered].slice(0, MAX_LOCATION_HISTORY);
+  saveLocationHistory(next);
+  return next;
+}
+
+export function updateLocationInHistory(loc: SavedLocation): void {
+  const sanitized = sanitizeSavedLocation(loc);
+  if (!sanitized) return;
+  const prev = loadLocationHistory();
+  const idx = prev.findIndex((item) => isSameCoords(item.lat, item.lon, sanitized.lat, sanitized.lon));
+  if (idx < 0) return;
+  const next = [...prev];
+  next[idx] = sanitized;
+  saveLocationHistory(next);
+}
+
+export function removeLocationFromHistory(lat: number, lon: number): SavedLocation[] {
+  const prev = loadLocationHistory();
+  const next = prev.filter((item) => !isSameCoords(item.lat, item.lon, lat, lon));
+  saveLocationHistory(next);
+  return next;
+}
+
 export function getApiBase(): string {
   const envBase =
     typeof import.meta !== 'undefined' &&

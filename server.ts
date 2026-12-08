@@ -33,9 +33,10 @@ const CHMI_BOUNDS: [[number, number], [number, number]] = [
 
 const CHMI_BASE = 'https://opendata.chmi.cz/meteorology/weather/radar/composite';
 const EUMETSAT_WMS = 'https://view.eumetsat.int/geoserver/ows';
-const CLOUD_BOUNDS: [[number, number], [number, number]] = [
-  [45.5, 6.5],
-  [55.0, 23.5],
+// Full European + Atlantic Meteosat 0° FES window (covers Czechia, UK, Northern Ireland, Ireland, Europe)
+const EUROPE_CLOUD_BOUNDS: [[number, number], [number, number]] = [
+  [26.0, -24.0],
+  [63.5, 42.0],
 ];
 const YR_USER_AGENT = 'TomatPlayMeteo/1.0 (https://tomatplay.com/meteo; contact@tomatplay.com)';
 
@@ -71,13 +72,20 @@ interface CacheEntry<T> {
 }
 
 const radarIndexCache = new Map<RadarProduct, CacheEntry<RadarPayload>>();
-let rainviewerIndexCache: CacheEntry<RadarPayload> | null = null;
+interface RainViewerRawIndex {
+  host: string;
+  past: RainViewerApiFrame[];
+  nowcast: RainViewerApiFrame[];
+  nowTimestamp: number;
+}
+let rainviewerApiCache: CacheEntry<RainViewerRawIndex> | null = null;
 const rainviewerPathMap = new Map<string, { host: string; path: string }>();
 const tileCache = new Map<string, CacheEntry<Buffer>>();
-const MAX_TILE_CACHE = 400;
+const MAX_TILE_CACHE = 600;
 
 const cloudMotionCache = new Map<string, CacheEntry<{ vx15: number; vy15: number }>>();
 let cloudTimesCache: CacheEntry<number[]> | null = null;
+let worldCloudTimeCache: CacheEntry<string> | null = null;
 const forecastCache = new Map<string, CacheEntry<ForecastPayload>>();
 const geocodeCache = new Map<string, CacheEntry<LocationSearchResult[]>>();
 const localizeCache = new Map<string, CacheEntry<LocationSearchResult | null>>();
@@ -283,10 +291,175 @@ function sampleStormRgb(t: number): [number, number, number] {
 }
 
 /**
+ * Shared precipitation raster styler for both ČHMÚ single-image composites and
+ * RainViewer 256×256 XYZ tiles. Remaps intensity [0,1] onto the unified
+ * light-blue -> deep-purple spectrum, draws crisp #312e81 outer contours, and stamps
+ * pure-white rain streaks ("///") or snowflake stars ("*") aligned on a global grid.
+ */
+function stylePrecipitationBuffer(
+  intensity: Float32Array,
+  width: number,
+  height: number,
+  phase: PrecipPhase,
+  originX = 0,
+  originY = 0,
+): Buffer {
+  const totalPx = width * height;
+  const out = Buffer.alloc(totalPx * 4);
+  const edgeMask = new Uint8Array(totalPx);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = y * width + x;
+      const t = intensity[p];
+      const oi = p * 4;
+
+      if (t >= 0) {
+        let [r, g, b] = sampleStormRgb(t);
+        let a = 228;
+
+        // Crisp dark-indigo contour where precipitation touches clear/dry air
+        let hasClearNeighbor = false;
+        let precipNeighbors = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = x + dx;
+            if (nx < 0 || nx >= width) continue;
+            if (intensity[ny * width + nx] >= 0) precipNeighbors++;
+            else if (dx === 0 || dy === 0) hasClearNeighbor = true;
+          }
+        }
+
+        if (hasClearNeighbor && precipNeighbors >= 3) {
+          r = 49;
+          g = 46;
+          b = 129; // #312e81 clear contour around rain/snow area
+          a = 240;
+          edgeMask[p] = 1;
+        }
+
+        out[oi] = r;
+        out[oi + 1] = g;
+        out[oi + 2] = b;
+        out[oi + 3] = a;
+      }
+    }
+  }
+
+  // Stamp crisp, solid pure-white rain streaks ("///") or snowflake stars ("*")
+  // aligned cleanly in global pixel coordinates across 256px tile seams
+  const glyphMask = new Uint8Array(totalPx);
+  const CELL_W = 20;
+  const CELL_H = 18;
+  const minRow = Math.floor((originY - 5 - 9) / CELL_H);
+  const maxRow = Math.ceil((originY + height + 5 - 9) / CELL_H);
+
+  for (let row = minRow; row <= maxRow; row++) {
+    const gy = 9 + row * CELL_H - originY;
+    const xOffset = (((row % 2) + 2) % 2) * 10;
+    const minCol = Math.floor((originX - 5 - 9 - xOffset) / CELL_W);
+    const maxCol = Math.ceil((originX + width + 5 - 9 - xOffset) / CELL_W);
+
+    for (let col = minCol; col <= maxCol; col++) {
+      const gx = 9 + xOffset + col * CELL_W - originX;
+      if (gx < -4 || gx >= width + 4 || gy < -4 || gy >= height + 4) continue;
+
+      if (gx >= 0 && gx < width && gy >= 0 && gy < height) {
+        const centerIdx = gy * width + gx;
+        if (intensity[centerIdx] < 0 || edgeMask[centerIdx]) continue;
+      } else {
+        const cx = Math.max(0, Math.min(width - 1, gx));
+        const cy = Math.max(0, Math.min(height - 1, gy));
+        if (intensity[cy * width + cx] < 0) continue;
+      }
+
+      if (phase === 'snow') {
+        for (let dy = -4; dy <= 4; dy++) {
+          for (let dx = -4; dx <= 4; dx++) {
+            const isArm =
+              Math.abs(dx) + Math.abs(dy) <= 1 ||
+              (dx === 0 && Math.abs(dy) <= 4) ||
+              (dy === 0 && Math.abs(dx) <= 4) ||
+              (Math.abs(dx) === Math.abs(dy) && Math.abs(dx) <= 3);
+            if (!isArm) continue;
+            const px = gx + dx;
+            const py = gy + dy;
+            if (px < 0 || px >= width || py < 0 || py >= height) continue;
+            const p = py * width + px;
+            if (intensity[p] < 0 || edgeMask[p]) continue;
+            glyphMask[p] = 1;
+          }
+        }
+      } else {
+        for (let dy = -4; dy <= 4; dy++) {
+          for (let dx = -4; dx <= 4; dx++) {
+            const sum = dx + dy;
+            const diff = Math.abs(dx - dy);
+            const isRainLine =
+              ((sum === -5 || sum === -4) && dx <= 0 && dy <= 0 && diff <= 3) ||
+              ((sum === 0 || sum === 1) && Math.abs(dx) <= 3 && Math.abs(dy) <= 3 && diff <= 4) ||
+              ((sum === 5 || sum === 6) && dx >= 0 && dy >= 0 && diff <= 3);
+            if (!isRainLine) continue;
+            const px = gx + dx;
+            const py = gy + dy;
+            if (px < 0 || px >= width || py < 0 || py >= height) continue;
+            const p = py * width + px;
+            if (intensity[p] < 0 || edgeMask[p]) continue;
+            glyphMask[p] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Apply 1px dark contrast halo around glyphs (so pure white pops even on light blue & clouds)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = y * width + x;
+      if (glyphMask[p] || intensity[p] < 0 || edgeMask[p]) continue;
+      let touchesGlyph = false;
+      for (let dy = -1; dy <= 1 && !touchesGlyph; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          if (nx < 0 || nx >= width) continue;
+          if (glyphMask[ny * width + nx]) {
+            touchesGlyph = true;
+            break;
+          }
+        }
+      }
+      if (touchesGlyph) {
+        const oi = p * 4;
+        out[oi] = Math.round(out[oi] * 0.45);
+        out[oi + 1] = Math.round(out[oi + 1] * 0.5);
+        out[oi + 2] = Math.round(out[oi + 2] * 0.65);
+        out[oi + 3] = 242;
+      }
+    }
+  }
+
+  // Stamp 100% solid pure white (#FFFFFF) over all glyph pixels
+  for (let p = 0; p < totalPx; p++) {
+    if (!glyphMask[p]) continue;
+    const oi = p * 4;
+    out[oi] = 255;
+    out[oi + 1] = 255;
+    out[oi + 2] = 255;
+    out[oi + 3] = 255;
+  }
+
+  return encodeRgbaPng(width, height, out);
+}
+
+/**
  * Decodes a ČHMÚ pacz2gmaps3 indexed PNG, strips black frame borders/lines/text
- * and gray watermark boxes, remaps all precipitation intensities strictly onto the
- * light-blue -> deep-purple spectrum, and marks the active rain/snow zone with
- * a crisp contour and intuitive rain-streak or snowflake texture.
+ * and gray watermark boxes, then runs unified precipitation styling.
  */
 function stripAndStyleChmiRadar(pngBuffer: Buffer, phase: PrecipPhase): Buffer {
   if (pngBuffer.length < 8 || !pngBuffer.subarray(0, 8).equals(PNG_SIG)) {
@@ -346,107 +519,71 @@ function stripAndStyleChmiRadar(pngBuffer: Buffer, phase: PrecipPhase): Buffer {
     }
   }
 
-  const out = Buffer.alloc(totalPx * 4);
-  const edgeMask = new Uint8Array(totalPx);
+  return stylePrecipitationBuffer(intensity, width, height, phase, 0, 0);
+}
 
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const p = y * width + x;
-      const t = intensity[p];
-      const oi = p * 4;
-
-      if (t >= 0) {
-        let [r, g, b] = sampleStormRgb(t);
-        let a = 228;
-
-        // Crisp dark-indigo contour where precipitation touches clear/dry air
-        let hasClearNeighbor = false;
-        let precipNeighbors = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-          const ny = y + dy;
-          if (ny < 0 || ny >= height) continue;
-          for (let dx = -1; dx <= 1; dx++) {
-            if (dx === 0 && dy === 0) continue;
-            const nx = x + dx;
-            if (nx < 0 || nx >= width) continue;
-            if (intensity[ny * width + nx] >= 0) precipNeighbors++;
-            else if (dx === 0 || dy === 0) hasClearNeighbor = true;
-          }
-        }
-
-        if (hasClearNeighbor && precipNeighbors >= 3) {
-          r = 49;
-          g = 46;
-          b = 129; // #312e81 clear contour around rain/snow area
-          a = 240;
-          edgeMask[p] = 1;
-        }
-
-        out[oi] = r;
-        out[oi + 1] = g;
-        out[oi + 2] = b;
-        out[oi + 3] = a;
-      }
+function mapRainViewerPixelToIntensity(r: number, g: number, b: number, a: number): number {
+  if (a < 25) return -1;
+  if (a < 255) {
+    return Math.max(0, Math.min(0.18, ((a - 20) / 170) * 0.18));
+  }
+  if (r === 255 && g === 255 && b === 255) return 1.0;
+  if (r === 255 && b === 255) {
+    return Math.max(0.9, Math.min(0.99, 0.9 + ((g - 78) / 92) * 0.09));
+  }
+  if (r === 255 && b === 0 && g >= 120) {
+    return Math.max(0.58, Math.min(0.76, 0.58 + ((238 - g) / 109) * 0.18));
+  }
+  if (b === 0 && r >= 80 && g <= 80) {
+    return Math.max(0.77, Math.min(0.89, 0.77 + ((255 - r) / 162) * 0.12));
+  }
+  if (b >= 95 && g >= 65) {
+    if (r > 0) {
+      return Math.max(0.19, Math.min(0.3, 0.19 + ((136 - r) / 136) * 0.11));
     }
+    return Math.max(0.31, Math.min(0.57, 0.31 + ((224 - b) / 120) * 0.26));
+  }
+  return 0.35;
+}
+
+function styleRainViewerRadar(
+  pngBuffer: Buffer,
+  phase: PrecipPhase,
+  tileX: number,
+  tileY: number,
+): Buffer {
+  if (pngBuffer.length < 8 || !pngBuffer.subarray(0, 8).equals(PNG_SIG)) {
+    return pngBuffer;
+  }
+  const decoded = decodePngToPixels(pngBuffer);
+  if (decoded.bpp !== 4 || decoded.width <= 0 || decoded.height <= 0) {
+    return pngBuffer;
   }
 
-  // Stamp larger, clearly legible rain-streak or snowflake icons inside precipitation regions
-  const CELL_W = 20;
-  const CELL_H = 18;
-  for (let row = 0, gy = 9; gy < height - 5; row++, gy += CELL_H) {
-    const xOffset = (row % 2) * 10;
-    for (let gx = 9 + xOffset; gx < width - 5; gx += CELL_W) {
-      const centerIdx = gy * width + gx;
-      if (intensity[centerIdx] < 0 || edgeMask[centerIdx]) continue;
+  const { width, height, data } = decoded;
+  const totalPx = width * height;
+  const intensity = new Float32Array(totalPx);
+  let hasPrecip = false;
 
-      if (phase === 'snow') {
-        // 9x9 crisp 8-arm snowflake crystal
-        for (let dy = -4; dy <= 4; dy++) {
-          for (let dx = -4; dx <= 4; dx++) {
-            const isArm =
-              (dx === 0 && Math.abs(dy) <= 4) ||
-              (dy === 0 && Math.abs(dx) <= 3) ||
-              (Math.abs(dx) === Math.abs(dy) && Math.abs(dx) <= 3);
-            if (!isArm) continue;
-            const px = gx + dx;
-            const py = gy + dy;
-            if (px < 0 || px >= width || py < 0 || py >= height) continue;
-            const p = py * width + px;
-            if (intensity[p] < 0 || edgeMask[p]) continue;
-            const oi = p * 4;
-            out[oi] = Math.min(255, Math.round(out[oi] + (255 - out[oi]) * 0.85));
-            out[oi + 1] = Math.min(255, Math.round(out[oi + 1] + (255 - out[oi + 1]) * 0.85));
-            out[oi + 2] = Math.min(255, Math.round(out[oi + 2] + (255 - out[oi + 2]) * 0.85));
-            out[oi + 3] = 248;
-          }
-        }
-      } else {
-        // 3 parallel crisp diagonal rain streaks ("///")
-        for (let dy = -3; dy <= 3; dy++) {
-          for (let dx = -3; dx <= 3; dx++) {
-            const sum = dx + dy;
-            const isRainLine =
-              (sum === -3 && dx <= 0 && dy <= 0) ||
-              (sum === 0 && Math.abs(dx) <= 2) ||
-              (sum === 3 && dx >= 0 && dy >= 0);
-            if (!isRainLine) continue;
-            const px = gx + dx;
-            const py = gy + dy;
-            if (px < 0 || px >= width || py < 0 || py >= height) continue;
-            const p = py * width + px;
-            if (intensity[p] < 0 || edgeMask[p]) continue;
-            const oi = p * 4;
-            out[oi] = Math.min(255, Math.round(out[oi] + (255 - out[oi]) * 0.82));
-            out[oi + 1] = Math.min(255, Math.round(out[oi + 1] + (255 - out[oi + 1]) * 0.82));
-            out[oi + 2] = Math.min(255, Math.round(out[oi + 2] + (255 - out[oi + 2]) * 0.82));
-            out[oi + 3] = 245;
-          }
-        }
-      }
-    }
+  for (let p = 0; p < totalPx; p++) {
+    const i = p * 4;
+    const t = mapRainViewerPixelToIntensity(data[i], data[i + 1], data[i + 2], data[i + 3]);
+    intensity[p] = t;
+    if (t >= 0) hasPrecip = true;
   }
 
-  return encodeRgbaPng(width, height, out);
+  if (!hasPrecip) {
+    return pngBuffer;
+  }
+
+  return stylePrecipitationBuffer(
+    intensity,
+    width,
+    height,
+    phase,
+    tileX * width,
+    tileY * height,
+  );
 }
 
 function lonToMercatorX(lon: number): number {
@@ -457,14 +594,18 @@ function latToMercatorY(lat: number): number {
   return (Math.log(Math.tan(((90 + lat) * Math.PI) / 360)) * 20037508.34) / Math.PI;
 }
 
-const CLOUD_BBOX_3857 = [
-  lonToMercatorX(CLOUD_BOUNDS[0][1]),
-  latToMercatorY(CLOUD_BOUNDS[0][0]),
-  lonToMercatorX(CLOUD_BOUNDS[1][1]),
-  latToMercatorY(CLOUD_BOUNDS[1][0]),
-]
-  .map((n) => n.toFixed(0))
-  .join(',');
+function boundsToMercatorBbox(bounds: [[number, number], [number, number]]): string {
+  return [
+    lonToMercatorX(bounds[0][1]),
+    latToMercatorY(bounds[0][0]),
+    lonToMercatorX(bounds[1][1]),
+    latToMercatorY(bounds[1][0]),
+  ]
+    .map((n) => n.toFixed(0))
+    .join(',');
+}
+
+const EUROPE_CLOUD_BBOX_3857 = boundsToMercatorBbox(EUROPE_CLOUD_BOUNDS);
 
 function decodePngToPixels(buf: Buffer): { width: number; height: number; bpp: number; data: Buffer } {
   let pos = 8;
@@ -582,20 +723,135 @@ async function loadSatelliteCloudTimes(forceRefresh = false): Promise<number[]> 
   return times;
 }
 
-async function renderSatelliteCloudPng(timeIso: string): Promise<Buffer> {
-  const cacheKey = `cloud:v3:${timeIso}`;
+async function loadWorldCloudTime(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && worldCloudTimeCache && Date.now() < worldCloudTimeCache.expiresAt) {
+    return worldCloudTimeCache.value;
+  }
+
+  let timeIso: string;
+  try {
+    const capXml = await fetchText(
+      `${EUMETSAT_WMS}?service=WMS&request=GetCapabilities&version=1.3.0`,
+      8000,
+    );
+    const m = capXml.match(
+      /<Name>mumi:worldcloudmap_ir108<\/Name>[\s\S]*?<Dimension name="time"[^>]*default="([^"]+)"/,
+    );
+    if (m && m[1]) {
+      const parsed = Date.parse(m[1]);
+      if (Number.isFinite(parsed)) {
+        timeIso = new Date(parsed).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      } else {
+        const step = 3 * 60 * 60 * 1000;
+        timeIso = new Date(Math.floor((Date.now() - step) / step) * step)
+          .toISOString()
+          .replace(/\.\d{3}Z$/, 'Z');
+      }
+    } else {
+      const step = 3 * 60 * 60 * 1000;
+      timeIso = new Date(Math.floor((Date.now() - step) / step) * step)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, 'Z');
+    }
+  } catch {
+    const step = 3 * 60 * 60 * 1000;
+    timeIso = new Date(Math.floor((Date.now() - step) / step) * step)
+      .toISOString()
+      .replace(/\.\d{3}Z$/, 'Z');
+  }
+
+  worldCloudTimeCache = {
+    value: timeIso,
+    expiresAt: Date.now() + 15 * 60 * 1000,
+  };
+  return timeIso;
+}
+
+function isInsideEuropeClouds(lat: number, lon: number): boolean {
+  return (
+    lat >= EUROPE_CLOUD_BOUNDS[0][0] &&
+    lat <= EUROPE_CLOUD_BOUNDS[1][0] &&
+    lon >= EUROPE_CLOUD_BOUNDS[0][1] &&
+    lon <= EUROPE_CLOUD_BOUNDS[1][1]
+  );
+}
+
+function getWorldCloudBoundsForCoords(
+  lat: number,
+  lon: number,
+): { bounds: [[number, number], [number, number]]; boxKey: string } {
+  const qLat = Math.max(-50, Math.min(50, Math.round(lat / 10) * 10));
+  const qLon = Math.max(-150, Math.min(150, Math.round(lon / 15) * 15));
+  const south = Math.max(-66, qLat - 22);
+  const north = Math.min(66, qLat + 22);
+  const west = Math.max(-179.9, qLon - 34);
+  const east = Math.min(179.9, qLon + 34);
+  return {
+    bounds: [
+      [south, west],
+      [north, east],
+    ],
+    boxKey: `${south},${west},${north},${east}`,
+  };
+}
+
+async function renderWorldCloudPng(
+  timeIso: string,
+  boxKey: string,
+  bounds: [[number, number], [number, number]],
+): Promise<Buffer> {
+  const cacheKey = `wcloud:v4:${timeIso}:${boxKey}`;
   const cached = getTileCache(cacheKey);
   if (cached) return cached;
 
-  const width = 640;
-  const height = 440;
+  const width = 960;
+  const height = 620;
+  const bbox3857 = boundsToMercatorBbox(bounds);
+  const url =
+    `${EUMETSAT_WMS}?service=WMS&version=1.3.0&request=GetMap&styles=` +
+    `&bbox=${bbox3857}&width=${width}&height=${height}&crs=EPSG:3857` +
+    `&format=image/png&transparent=true&layers=mumi:worldcloudmap_ir108` +
+    `&time=${encodeURIComponent(timeIso)}`;
+
+  const irBuf = await fetchBuffer(url, 10000);
+  const ir = decodePngToPixels(irBuf);
+  const out = Buffer.alloc(width * height * 4);
+  const totalPx = width * height;
+
+  for (let p = 0; p < totalPx; p++) {
+    const aSrc = ir.bpp === 4 ? ir.data[p * 4 + 3] : 255;
+    if (aSrc === 0) continue;
+    const irVal = ir.data[p * ir.bpp];
+    if (irVal >= 134) {
+      const t = Math.max(0, Math.min(1, (irVal - 134) / 76));
+      const oi = p * 4;
+      const lum = Math.round(205 + t * 50);
+      out[oi] = lum;
+      out[oi + 1] = lum;
+      out[oi + 2] = Math.min(255, lum + 3);
+      out[oi + 3] = Math.round(Math.pow(t, 0.9) * 190);
+    }
+  }
+
+  const png = encodeRgbaPng(width, height, out);
+  setTileCache(cacheKey, png, 30 * 60 * 1000);
+  return png;
+}
+
+async function renderSatelliteCloudPng(timeIso: string): Promise<Buffer> {
+  const cacheKey = `cloud:v4:${timeIso}`;
+  const cached = getTileCache(cacheKey);
+  if (cached) return cached;
+
+  const width = 1152;
+  const height = 800;
   const baseParams =
-    `service=WMS&version=1.3.0&request=GetMap&styles=&bbox=${CLOUD_BBOX_3857}` +
+    `service=WMS&version=1.3.0&request=GetMap&styles=&bbox=${EUROPE_CLOUD_BBOX_3857}` +
     `&width=${width}&height=${height}&crs=EPSG:3857&format=image/png&transparent=true&time=${encodeURIComponent(timeIso)}`;
 
   const [clmBuf, irBuf] = await Promise.all([
-    fetchBuffer(`${EUMETSAT_WMS}?${baseParams}&layers=msg_fes:clm`, 10000),
-    fetchBuffer(`${EUMETSAT_WMS}?${baseParams}&layers=msg_fes:ir108`, 10000),
+    fetchBuffer(`${EUMETSAT_WMS}?${baseParams}&layers=msg_fes:clm`, 12000),
+    fetchBuffer(`${EUMETSAT_WMS}?${baseParams}&layers=msg_fes:ir108`, 12000),
   ]);
 
   const clm = decodePngToPixels(clmBuf);
@@ -658,13 +914,13 @@ async function estimateCloudDriftPer15Min(
     let bestDy = 0;
     let bestErr = Infinity;
 
-    // Coarse 4px-strided block matching over central region to measure 30-min satellite drift
-    for (let dy = -20; dy <= 20; dy++) {
-      for (let dx = -20; dx <= 20; dx++) {
+    // Coarse 8px-strided block matching over central region to measure 30-min satellite drift
+    for (let dy = -16; dy <= 16; dy++) {
+      for (let dx = -16; dx <= 16; dx++) {
         let err = 0;
         let cnt = 0;
-        for (let y = 40; y < h - 40; y += 4) {
-          for (let x = 40; x < w - 40; x += 4) {
+        for (let y = 40; y < h - 40; y += 8) {
+          for (let x = 40; x < w - 40; x += 8) {
             const a1 = prevPx.data[(y * w + x) * 4 + 3];
             const a2 = currPx.data[((y + dy) * w + (x + dx)) * 4 + 3];
             err += Math.abs(a2 - a1);
@@ -681,8 +937,8 @@ async function estimateCloudDriftPer15Min(
     }
 
     const drift = {
-      vx15: Math.max(-14, Math.min(14, bestDx / 2)),
-      vy15: Math.max(-14, Math.min(14, bestDy / 2)),
+      vx15: Math.max(-12, Math.min(12, bestDx / 2)),
+      vy15: Math.max(-12, Math.min(12, bestDy / 2)),
     };
 
     cloudMotionCache.set(baseTimeIso, {
@@ -703,7 +959,7 @@ async function renderAdvectedCloudPng(
     return renderSatelliteCloudPng(baseTimeIso);
   }
 
-  const cacheKey = `cloud:v3:${baseTimeIso}:lead:${leadMinutes}`;
+  const cacheKey = `cloud:v4:${baseTimeIso}:lead:${leadMinutes}`;
   const cached = getTileCache(cacheKey);
   if (cached) return cached;
 
@@ -833,8 +1089,8 @@ async function loadRadarFrames(product: RadarProduct, forceRefresh = false): Pro
     const iso = new Date(matchedCloudTs).toISOString().replace(/\.\d{3}Z$/, 'Z');
     const leadMin = Math.max(0, Math.min(90, Math.round((ts - matchedCloudTs) / 60000)));
     return leadMin > 0
-      ? `clouds/tile?v=3&time=${encodeURIComponent(iso)}&lead=${leadMin}`
-      : `clouds/tile?v=3&time=${encodeURIComponent(iso)}`;
+      ? `clouds/tile?v=4&time=${encodeURIComponent(iso)}&lead=${leadMin}`
+      : `clouds/tile?v=4&time=${encodeURIComponent(iso)}`;
   };
 
   const historyFrames: RadarFrame[] = recentHistory.map((item) => ({
@@ -890,7 +1146,7 @@ async function loadRadarFrames(product: RadarProduct, forceRefresh = false): Pro
     mode: 'chmi',
     product,
     bounds: CHMI_BOUNDS,
-    cloudBounds: CLOUD_BOUNDS,
+    cloudBounds: EUROPE_CLOUD_BOUNDS,
     generatedAt: new Date().toISOString(),
     nowTimestamp,
     frames: [...historyFrames, ...forecastFrames],
@@ -921,9 +1177,9 @@ interface RainViewerApiResponse {
   };
 }
 
-async function loadRainViewerFrames(forceRefresh = false): Promise<RadarPayload> {
-  if (!forceRefresh && rainviewerIndexCache && Date.now() < rainviewerIndexCache.expiresAt) {
-    return rainviewerIndexCache.value;
+async function loadRainViewerRawIndex(forceRefresh = false): Promise<RainViewerRawIndex> {
+  if (!forceRefresh && rainviewerApiCache && Date.now() < rainviewerApiCache.expiresAt) {
+    return rainviewerApiCache.value;
   }
 
   const rawText = await fetchText('https://api.rainviewer.com/public/weather-maps.json', 8000);
@@ -937,39 +1193,13 @@ async function loadRainViewerFrames(forceRefresh = false): Promise<RadarPayload>
   }
 
   const nowTimestamp = past[past.length - 1].time * 1000;
-  const frames: RadarFrame[] = [];
-
   for (const item of past) {
-    const tsMs = item.time * 1000;
-    const id = `rv-${item.time}`;
-    rainviewerPathMap.set(id, { host, path: item.path });
-    frames.push({
-      id,
-      filename: id,
-      timestamp: tsMs,
-      type: 'history',
-      offsetMinutes: Math.round((tsMs - nowTimestamp) / 60000),
-      tilePath: '',
-      cloudTilePath: null,
-      xyzTemplate: `radar/global-tile/${id}/{z}/{x}/{y}`,
-    });
+    rainviewerPathMap.set(`rv-${item.time}`, { host, path: item.path });
   }
-
   for (const item of nowcast) {
-    const tsMs = item.time * 1000;
-    if (tsMs <= nowTimestamp) continue;
-    const id = `rv-${item.time}`;
-    rainviewerPathMap.set(id, { host, path: item.path });
-    frames.push({
-      id,
-      filename: id,
-      timestamp: tsMs,
-      type: 'forecast',
-      offsetMinutes: Math.round((tsMs - nowTimestamp) / 60000),
-      tilePath: '',
-      cloudTilePath: null,
-      xyzTemplate: `radar/global-tile/${id}/{z}/{x}/{y}`,
-    });
+    if (item.time * 1000 > nowTimestamp) {
+      rainviewerPathMap.set(`rv-${item.time}`, { host, path: item.path });
+    }
   }
 
   // Keep rainviewerPathMap bounded
@@ -979,23 +1209,98 @@ async function loadRainViewerFrames(forceRefresh = false): Promise<RadarPayload>
     for (const k of keys) rainviewerPathMap.delete(k);
   }
 
-  const payload: RadarPayload = {
-    source: 'RainViewer Global Radar',
+  const rawIndex: RainViewerRawIndex = { host, past, nowcast, nowTimestamp };
+  rainviewerApiCache = {
+    value: rawIndex,
+    expiresAt: Date.now() + 2 * 60 * 1000, // 2 min cache
+  };
+  return rawIndex;
+}
+
+async function loadRainViewerFrames(
+  forceRefresh = false,
+  lat = DEFAULT_LOCATION.lat,
+  lon = DEFAULT_LOCATION.lon,
+): Promise<RadarPayload> {
+  const inEurope = isInsideEuropeClouds(lat, lon);
+  const inGeostationaryRing = !inEurope && Math.abs(lat) <= 68;
+
+  const [rawIndex, europeCloudTimes, worldCloudTime] = await Promise.all([
+    loadRainViewerRawIndex(forceRefresh),
+    inEurope ? loadSatelliteCloudTimes(forceRefresh).catch(() => [] as number[]) : Promise.resolve([] as number[]),
+    inGeostationaryRing ? loadWorldCloudTime(forceRefresh).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  let cloudBounds: [[number, number], [number, number]] = [[-85, -180], [85, 180]];
+  let resolveCloudPath: (tsMs: number) => string | null = () => null;
+  let source = 'RainViewer Global Radar';
+
+  if (inEurope && europeCloudTimes.length > 0) {
+    cloudBounds = EUROPE_CLOUD_BOUNDS;
+    source = 'RainViewer Global Radar & EUMETSAT';
+    resolveCloudPath = (tsMs: number) => {
+      let matchedCloudTs = europeCloudTimes[0];
+      for (const ct of europeCloudTimes) {
+        if (ct <= tsMs) matchedCloudTs = ct;
+      }
+      const iso = new Date(matchedCloudTs).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      const leadMin = Math.max(0, Math.min(90, Math.round((tsMs - matchedCloudTs) / 60000)));
+      return leadMin > 0
+        ? `clouds/tile?v=4&time=${encodeURIComponent(iso)}&lead=${leadMin}`
+        : `clouds/tile?v=4&time=${encodeURIComponent(iso)}`;
+    };
+  } else if (inGeostationaryRing && worldCloudTime) {
+    const worldBox = getWorldCloudBoundsForCoords(lat, lon);
+    cloudBounds = worldBox.bounds;
+    source = 'RainViewer Global Radar & EUMETSAT Global';
+    const worldPath = `clouds/world-tile?v=4&time=${encodeURIComponent(worldCloudTime)}&box=${encodeURIComponent(worldBox.boxKey)}`;
+    resolveCloudPath = () => worldPath;
+  }
+
+  const { past, nowcast, nowTimestamp } = rawIndex;
+  const frames: RadarFrame[] = [];
+
+  for (const item of past) {
+    const tsMs = item.time * 1000;
+    const id = `rv-${item.time}`;
+    frames.push({
+      id,
+      filename: id,
+      timestamp: tsMs,
+      type: 'history',
+      offsetMinutes: Math.round((tsMs - nowTimestamp) / 60000),
+      tilePath: '',
+      cloudTilePath: resolveCloudPath(tsMs),
+      xyzTemplate: `radar/global-tile/${id}/{z}/{x}/{y}`,
+    });
+  }
+
+  for (const item of nowcast) {
+    const tsMs = item.time * 1000;
+    if (tsMs <= nowTimestamp) continue;
+    const id = `rv-${item.time}`;
+    frames.push({
+      id,
+      filename: id,
+      timestamp: tsMs,
+      type: 'forecast',
+      offsetMinutes: Math.round((tsMs - nowTimestamp) / 60000),
+      tilePath: '',
+      cloudTilePath: resolveCloudPath(tsMs),
+      xyzTemplate: `radar/global-tile/${id}/{z}/{x}/{y}`,
+    });
+  }
+
+  return {
+    source,
     mode: 'rainviewer',
     product: 'cappi',
     bounds: [[-85, -180], [85, 180]],
-    cloudBounds: [[-85, -180], [85, 180]],
+    cloudBounds,
     generatedAt: new Date().toISOString(),
     nowTimestamp,
     frames,
   };
-
-  rainviewerIndexCache = {
-    value: payload,
-    expiresAt: Date.now() + 2 * 60 * 1000, // 2 min cache
-  };
-
-  return payload;
 }
 
 // --- yr.no (MET Norway) Forecast Types & Parser ---
@@ -1714,7 +2019,7 @@ function buildApiRouter(): express.Router {
 
       const data = useChmi
         ? await loadRadarFrames(productParam, force)
-        : await loadRainViewerFrames(force);
+        : await loadRainViewerFrames(force, lat, lon);
       res.json(data);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load radar frames';
@@ -1744,7 +2049,7 @@ function buildApiRouter(): express.Router {
 
       let target = rainviewerPathMap.get(frameId);
       if (!target) {
-        await loadRainViewerFrames(false);
+        await loadRainViewerRawIndex(false);
         target = rainviewerPathMap.get(frameId);
       }
       if (!target) {
@@ -1752,12 +2057,21 @@ function buildApiRouter(): express.Router {
         return;
       }
 
-      const cacheKey = `rv:${frameId}:${z}:${x}:${y}`;
-      let imgBuffer = getTileCache(cacheKey);
+      const phase: PrecipPhase = req.query.phase === 'snow' ? 'snow' : 'rain';
+      const styledCacheKey = `rv:${frameId}:${phase}:v6:${z}:${x}:${y}`;
+      let imgBuffer = getTileCache(styledCacheKey);
+
       if (!imgBuffer) {
-        const upstreamUrl = `${target.host}${target.path}/256/${z}/${x}/${y}/2/1_1.png`;
-        imgBuffer = await fetchBuffer(upstreamUrl, 8000);
-        setTileCache(cacheKey, imgBuffer, 15 * 60 * 1000);
+        const rawCacheKey = `raw-rv:${frameId}:${z}:${x}:${y}`;
+        let rawBuffer = getTileCache(rawCacheKey);
+        if (!rawBuffer) {
+          // Use unsmoothed scheme 2 (0_0) so quantized reflectivity colors map cleanly with zero antialias mud
+          const upstreamUrl = `${target.host}${target.path}/256/${z}/${x}/${y}/2/0_0.png`;
+          rawBuffer = await fetchBuffer(upstreamUrl, 8000);
+          setTileCache(rawCacheKey, rawBuffer, 15 * 60 * 1000);
+        }
+        imgBuffer = styleRainViewerRadar(rawBuffer, phase, x, y);
+        setTileCache(styledCacheKey, imgBuffer, 15 * 60 * 1000);
       }
 
       res.setHeader('Content-Type', 'image/png');
@@ -1786,7 +2100,7 @@ function buildApiRouter(): express.Router {
       }
 
       const phase: PrecipPhase = req.query.phase === 'snow' ? 'snow' : 'rain';
-      const cacheKey = `${kind}:${product}:${phase}:v4:${filename}`;
+      const cacheKey = `${kind}:${product}:${phase}:v5:${filename}`;
       let imgBuffer = getTileCache(cacheKey);
 
       if (!imgBuffer) {
@@ -1839,6 +2153,42 @@ function buildApiRouter(): express.Router {
       res.send(imgBuffer);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load cloud tile';
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  router.get('/clouds/world-tile', async (req: Request, res: Response) => {
+    try {
+      const rawTime = typeof req.query.time === 'string' ? req.query.time : '';
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$/.test(rawTime)) {
+        res.status(400).json({ error: 'Invalid world cloud timestamp' });
+        return;
+      }
+      const rawBox = typeof req.query.box === 'string' ? req.query.box : '';
+      const parts = rawBox.split(',').map(Number);
+      if (
+        parts.length !== 4 ||
+        parts.some((n) => !Number.isFinite(n)) ||
+        parts[0] < -68 ||
+        parts[2] > 68 ||
+        parts[0] >= parts[2] ||
+        parts[1] < -180 ||
+        parts[3] > 180 ||
+        parts[1] >= parts[3]
+      ) {
+        res.status(400).json({ error: 'Invalid world cloud bounding box' });
+        return;
+      }
+      const bounds: [[number, number], [number, number]] = [
+        [parts[0], parts[1]],
+        [parts[2], parts[3]],
+      ];
+      const imgBuffer = await renderWorldCloudPng(rawTime, rawBox, bounds);
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(imgBuffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load world cloud tile';
       res.status(502).json({ error: msg });
     }
   });
